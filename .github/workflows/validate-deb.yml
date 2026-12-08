@@ -1,0 +1,110 @@
+name: Validate Debian packages
+on:
+  push:
+    branches: [ci/debian-packages-validation]
+permissions:
+  contents: read
+  id-token: write
+  attestations: write
+  artifact-metadata: write
+jobs:
+  build-linux:
+    strategy:
+      matrix:
+        include:
+          - arch: x64
+            deb_arch: amd64
+            runner: ubuntu-latest
+            targets: dir AppImage deb
+          - arch: arm64
+            deb_arch: arm64
+            runner: ubuntu-24.04-arm
+            targets: dir deb
+    runs-on: ${{ matrix.runner }}
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+
+      - name: Install dependencies
+        run: npm ci --ignore-scripts
+
+      - name: Install Linux FFmpeg build tools
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y build-essential binutils diffutils nasm perl pkg-config zsync
+
+      - name: Build FFmpeg and FFprobe from pinned source
+        run: npm run build:ffmpeg-source
+
+      - name: Verify bundled FFmpeg binary
+        run: |
+          node -e "const fs=require('node:fs'); const ffmpeg=require('ffmpeg-static'); if (typeof ffmpeg !== 'string' || !fs.existsSync(ffmpeg)) { throw new Error('Bundled ffmpeg-static binary is missing: ' + ffmpeg); } console.log('Using bundled ffmpeg binary: ' + ffmpeg);"
+
+      - name: Install Linux native build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libx11-dev libxt-dev libxtst-dev libxkbfile-dev libxi-dev libxrandr-dev libxinerama-dev libpipewire-0.3-dev libspa-0.2-dev libclang-dev libgstreamer1.0-dev libgstreamer-plugins-base1.0-dev xvfb xauth
+
+      - name: Setup Rust
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Remove stale uiohook build output
+        run: rm -rf node_modules/uiohook-napi/build
+
+      - name: Install app dependencies
+        run: npx electron-builder install-app-deps
+
+      - name: Build Linux app
+        env:
+          RECORDLY_APPIMAGE_DELTA: ${{ matrix.arch == 'x64' && '1' || '0' }}
+        run: |
+          npm run build:platform-native-helpers
+          npx tsc
+          npx vite build
+          npm run normalize:electron-main-cjs
+          npm run smoke:electron-main-cjs
+          npx electron-builder --linux ${{ matrix.targets }} --${{ matrix.arch }} --publish never
+          test -f "release/Recordly-linux-${{ matrix.deb_arch }}.deb"
+          test "$(dpkg-deb -f "release/Recordly-linux-${{ matrix.deb_arch }}.deb" Architecture)" = "${{ matrix.deb_arch }}"
+          if [ "${{ matrix.arch }}" = x64 ]; then
+            test -s release/Recordly-linux-x64.AppImage.zsync
+          fi
+
+      - name: Smoke test packaged Linux paths
+        run: npm run smoke:packaged-binaries
+
+      - name: Install and smoke test Debian package
+        run: sh scripts/smoke-installed-deb.sh "release/Recordly-linux-${{ matrix.deb_arch }}.deb"
+
+      - name: Archive corresponding FFmpeg source
+        working-directory: node_modules/ffmpeg-static/ffmpeg.sources
+        run: zip -qr "../../../release/Recordly-linux-${{ matrix.arch }}-ffmpeg-source.zip" .
+
+      - name: Generate Linux artifact checksums
+        run: npm run checksums:release -- "SHA256SUMS-linux-${{ matrix.arch }}.txt"
+
+      - name: Attest Linux artifacts
+        uses: actions/attest@v4
+        with:
+          subject-checksums: release/SHA256SUMS-linux-${{ matrix.arch }}.txt
+
+      - name: Upload Linux build
+        uses: actions/upload-artifact@v4
+        with:
+          name: linux-${{ matrix.arch }}-release
+          path: |
+            release/**/*.AppImage
+            release/**/*.AppImage.zsync
+            release/**/*.deb
+            release/**/*.blockmap
+            release/latest-linux.yml
+            release/latest-linux-arm64.yml
+            release/*-ffmpeg-source.zip
+            release/SHA256SUMS*.txt
+          if-no-files-found: error
+          retention-days: 30
